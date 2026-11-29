@@ -1,7 +1,7 @@
 """
 export_onnx.py - export the denoiser to ONNX for the browser demo (demo/).
 
-    .venv/bin/python export_onnx.py            # checkpoints/latest.pt -> demo/model_int8.onnx (CPU), demo/model_fp16.onnx (GPU) + demo/vocab.json
+    .venv/bin/python export_onnx.py            # checkpoints/latest.pt -> demo/model_int8.onnx (CPU), demo/model_gpu.onnx (GPU) + demo/vocab.json
 
 One model call = one denoising step for one sprite: inputs are a batch of 2
 (conditional + unconditional, for classifier-free guidance). The sampling loop
@@ -17,6 +17,29 @@ import numpy as np
 import torch
 
 from model import ModelConfig, Denoiser, Tokenizer, load_checkpoint
+
+
+def save_fp16_weights_fp32_compute(src, dst, min_size=1024):
+    """Store large fp32 initializers as fp16 + a Cast back to fp32 (graph math stays fp32)."""
+    import onnx
+    from onnx import helper, numpy_helper, TensorProto
+    m = onnx.load(src)
+    g = m.graph
+    casts = []
+    for init in g.initializer:
+        if init.data_type != TensorProto.FLOAT:
+            continue
+        arr = numpy_helper.to_array(init)
+        if arr.size < min_size:
+            continue
+        name = init.name
+        init.CopyFrom(numpy_helper.from_array(arr.astype(np.float16), name + "__fp16"))
+        casts.append(helper.make_node("Cast", [name + "__fp16"], [name], to=TensorProto.FLOAT,
+                                      name=name + "__to_fp32"))
+    for n in reversed(casts):
+        g.node.insert(0, n)
+    onnx.checker.check_model(m)
+    onnx.save(m, dst)
 
 
 def main():
@@ -46,11 +69,12 @@ def main():
     int8_path = os.path.join(args.out_dir, "model_int8.onnx")
     quantize_dynamic(fp32_path, int8_path, weight_type=QuantType.QInt8)
 
-    # fp16 copy for WebGPU (the int8 ops above are CPU-oriented). Inputs/outputs stay fp32.
-    import onnx
-    from onnxruntime.transformers.float16 import convert_float_to_float16
-    fp16_path = os.path.join(args.out_dir, "model_fp16.onnx")
-    onnx.save(convert_float_to_float16(onnx.load(fp32_path), keep_io_types=True), fp16_path)
+    # GPU model: weights *stored* as fp16 (half the download), but every weight goes
+    # through a Cast to fp32, so the GPU computes in fp32. ONNX Runtime constant-folds
+    # those Casts on the CPU when the session is created, so this also works on GPUs
+    # without WebGPU's "shader-f16" feature.
+    gpu_path = os.path.join(args.out_dir, "model_gpu.onnx")
+    save_fp16_weights_fp32_compute(fp32_path, gpu_path)
 
     with open(os.path.join(args.out_dir, "vocab.json"), "w") as f:
         json.dump({"vocab": tok.itos, "max_len": cfg.max_text_len, "step": ckpt["step"],
@@ -61,7 +85,7 @@ def main():
     with torch.no_grad():
         ref = model(x, t, tokens).numpy()
     feeds = {"x": x.numpy(), "t": t.numpy(), "tokens": tokens.numpy()}
-    for path in (fp32_path, int8_path, fp16_path):
+    for path in (fp32_path, int8_path, gpu_path):
         out = ort.InferenceSession(path).run(None, feeds)[0]
         print(f"{path}: {os.path.getsize(path) / 2**20:.1f} MB, max |diff| vs PyTorch {np.abs(out - ref).max():.4f}")
     os.remove(fp32_path)  # the demo only needs the int8 model

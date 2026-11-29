@@ -66,7 +66,7 @@ python -m venv .venv
    ```bash
    .venv/bin/python export.py        # checkpoints/model_int8.pt (34 MB) for generate.py
    .venv/bin/pip install onnx onnxruntime onnxscript
-   .venv/bin/python export_onnx.py   # demo/model_int8.onnx (CPU) + demo/model_fp16.onnx (GPU) for the web demo
+   .venv/bin/python export_onnx.py   # demo/model_int8.onnx (CPU) + demo/model_gpu.onnx (GPU) for the web demo
    ```
 
 ## How it works
@@ -75,7 +75,7 @@ python -m venv .venv
 - **Text encoder:** a small 4-layer transformer trained from scratch together with the denoiser, with one token per word. Cross-attention lets each pixel look at the caption words.
 - **Training objective:** flow matching (rectified flow) with logit-normal timestep sampling. 10% of captions are dropped during training, so sampling can use classifier-free guidance.
 - **Sampling:** Euler steps from noise to image, the same in Python (`model.py`) and in JavaScript (`demo/index.html`).
-- **In the browser:** [ONNX Runtime Web](https://onnxruntime.ai/) runs an fp16 model on the GPU (WebGPU) or an int8 model on the CPU (WebAssembly).
+- **In the browser:** [ONNX Runtime Web](https://onnxruntime.ai/) runs the model on the GPU through WebGPU (weights stored as fp16, math in fp32, so it also works on GPUs without fp16 support), or an int8 version on the CPU through WebAssembly. If the GPU fails, the page switches to the CPU automatically.
 
 The demo model was trained for 40,000 steps at batch size 128 (about 5M images, under 4 epochs) on a single 16 GB GPU.
 

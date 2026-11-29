@@ -52,7 +52,7 @@
 <script>
 const PAD = 0, BOS = 1, UNK = 2;
 const $ = (id) => document.getElementById(id);
-let session, meta, stoi;
+let session, meta, stoi, want = "auto", onGpu = false;
 
 // ---- tokenizer: same as model.py (one token per word) ----
 function splitWords(text) { return text.toLowerCase().match(/[a-z0-9']+/g) || []; }
@@ -124,7 +124,18 @@ $("form").addEventListener("submit", async (e) => {
   $("go").disabled = true;
   const t0 = performance.now();
   try {
-    const img = toImageData(await generate(prompt, steps, cfg, seed));
+    let x;
+    try {
+      x = await generate(prompt, steps, cfg, seed);
+    } catch (err) {
+      // e.g. a GPU/driver that WebGPU can't run this model on: retry once on the CPU
+      if (!onGpu || want === "gpu") throw err;
+      console.warn("GPU run failed, switching to CPU:", err);
+      $("status").textContent = "GPU failed, switching to CPU…";
+      await loadCpu();
+      x = await generate(prompt, steps, cfg, seed);
+    }
+    const img = toImageData(x);
     show(img, prompt);
     const thumb = document.createElement("canvas");
     thumb.width = thumb.height = meta.image_size;
@@ -141,6 +152,18 @@ $("form").addEventListener("submit", async (e) => {
   $("go").disabled = false;
 });
 
+async function loadCpu() {
+  session = await ort.InferenceSession.create("model_int8.onnx", { executionProviders: ["wasm"] });
+  onGpu = false;
+  const n = ort.env.wasm.numThreads;
+  setReady(`CPU (${n} thread${n > 1 ? "s" : ""})`);
+}
+
+function setReady(device) {
+  $("status").textContent = `Model loaded on ${device}, training step ${meta.step.toLocaleString()}. Enter a prompt.`;
+  $("go").disabled = false; $("go").textContent = "Generate";
+}
+
 (async () => {
   try {
     // must be an absolute URL: onnxruntime can't resolve a relative prefix and then fails to import its .mjs
@@ -148,29 +171,28 @@ $("form").addEventListener("submit", async (e) => {
     ort.env.wasm.numThreads = crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
     meta = await (await fetch("vocab.json")).json();
     stoi = new Map(meta.vocab.map((w, i) => [w, i]));
-    const want = new URLSearchParams(location.search).get("backend") || "auto";
+    want = new URLSearchParams(location.search).get("backend") || "auto";
     $("backend").value = want;
     $("backend").onchange = () => { location.search = "?backend=" + $("backend").value; };
-    let device = null;
-    // GPU: fp16 model on WebGPU. CPU: int8 model on WebAssembly.
+    // GPU: model_gpu.onnx on WebGPU (fp16 weights, fp32 math, so no shader-f16 needed).
+    // CPU: int8 model on WebAssembly. Any GPU problem falls back to the CPU.
     if (want !== "cpu") {
       try {
         if (!navigator.gpu || !(await navigator.gpu.requestAdapter())) throw new Error("WebGPU is not available in this browser");
         $("status").textContent = "Loading model (GPU)…";
-        session = await ort.InferenceSession.create("model_fp16.onnx", { executionProviders: ["webgpu"] });
-        device = "GPU (WebGPU)";
+        session = await ort.InferenceSession.create("model_gpu.onnx", { executionProviders: ["webgpu"] });
+        await generate("", 1, 1, 0);  // test run: some GPUs only fail when the model actually runs
+        onGpu = true;
+        setReady("GPU (WebGPU)");
+        return;
       } catch (err) {
         console.warn("GPU unavailable, falling back to CPU:", err);
         if (want === "gpu") throw err;
+        session = null;
         $("status").textContent = `GPU not available (${err.message}), loading CPU model…`;
       }
     }
-    if (!session) {
-      session = await ort.InferenceSession.create("model_int8.onnx", { executionProviders: ["wasm"] });
-      device = `CPU (${ort.env.wasm.numThreads} thread${ort.env.wasm.numThreads > 1 ? "s" : ""})`;
-    }
-    $("status").textContent = `Model loaded on ${device}, training step ${meta.step.toLocaleString()}. Enter a prompt.`;
-    $("go").disabled = false; $("go").textContent = "Generate";
+    await loadCpu();
   } catch (err) {
     $("status").textContent = "Failed to load: " + err.message; console.error(err);
   }
