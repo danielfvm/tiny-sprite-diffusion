@@ -153,7 +153,7 @@ $("form").addEventListener("submit", async (e) => {
 });
 
 async function loadCpu() {
-  session = await ort.InferenceSession.create("model_int8.onnx", { executionProviders: ["wasm"] });
+  session = await ort.InferenceSession.create(meta.files.cpu, { executionProviders: ["wasm"] });
   onGpu = false;
   const n = ort.env.wasm.numThreads;
   setReady(`CPU (${n} thread${n > 1 ? "s" : ""})`);
@@ -169,18 +169,19 @@ function setReady(device) {
     // must be an absolute URL: onnxruntime can't resolve a relative prefix and then fails to import its .mjs
     ort.env.wasm.wasmPaths = new URL("vendor/", location.href).href;
     ort.env.wasm.numThreads = crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
-    meta = await (await fetch("vocab.json")).json();
+    // "no-cache": always check for a newer vocab.json, which names the current model files (with ?v=hash)
+    meta = await (await fetch("vocab.json", { cache: "no-cache" })).json();
     stoi = new Map(meta.vocab.map((w, i) => [w, i]));
     want = new URLSearchParams(location.search).get("backend") || "auto";
     $("backend").value = want;
     $("backend").onchange = () => { location.search = "?backend=" + $("backend").value; };
-    // GPU: model_gpu.onnx on WebGPU (fp16 weights, fp32 math, so no shader-f16 needed).
+    // GPU: model_gpu.onnx on WebGPU (int8-stored weights, fp32 math, so no shader-f16 needed).
     // CPU: int8 model on WebAssembly. Any GPU problem falls back to the CPU.
     if (want !== "cpu") {
       try {
         if (!navigator.gpu || !(await navigator.gpu.requestAdapter())) throw new Error("WebGPU is not available in this browser");
         $("status").textContent = "Loading model (GPU)…";
-        session = await ort.InferenceSession.create("model_gpu.onnx", { executionProviders: ["webgpu"] });
+        session = await ort.InferenceSession.create(meta.files.gpu, { executionProviders: ["webgpu"] });
         await generate("", 1, 1, 0);  // test run: some GPUs only fail when the model actually runs
         onGpu = true;
         setReady("GPU (WebGPU)");

@@ -19,27 +19,47 @@ import torch
 from model import ModelConfig, Denoiser, Tokenizer, load_checkpoint
 
 
-def save_fp16_weights_fp32_compute(src, dst, min_size=1024):
-    """Store large fp32 initializers as fp16 + a Cast back to fp32 (graph math stays fp32)."""
+def save_int8_weights_fp32_compute(src, dst, group=64, min_size=1024):
+    """
+    Store large fp32 weights as int8 (one fp32 scale per group of `group` values) and
+    rebuild them in the graph with plain ops:  Reshape(Cast(q, float) * scale, shape).
+    All inputs are constants, so ONNX Runtime constant-folds this into ordinary fp32
+    weights when the session is created: the download is ~4x smaller than fp32, but the
+    GPU only ever sees fp32 math (works without WebGPU's "shader-f16" feature).
+    (DequantizeLinear would be the standard op, but ORT deliberately doesn't fold it.)
+    """
     import onnx
     from onnx import helper, numpy_helper, TensorProto
     m = onnx.load(src)
     g = m.graph
-    casts = []
-    for init in g.initializer:
+    new_inits, nodes = [], []
+    for init in list(g.initializer):
         if init.data_type != TensorProto.FLOAT:
-            continue
-        arr = numpy_helper.to_array(init)
-        if arr.size < min_size:
-            continue
-        name = init.name
-        init.CopyFrom(numpy_helper.from_array(arr.astype(np.float16), name + "__fp16"))
-        casts.append(helper.make_node("Cast", [name + "__fp16"], [name], to=TensorProto.FLOAT,
-                                      name=name + "__to_fp32"))
-    for n in reversed(casts):
-        g.node.insert(0, n)
+            new_inits.append(init); continue
+        w = numpy_helper.to_array(init)
+        if w.size < min_size or w.size % group:
+            new_inits.append(init); continue        # small tensors (biases, norms) stay fp32
+        n = init.name
+        wg = w.reshape(-1, group)
+        scale = np.maximum(np.abs(wg).max(axis=1, keepdims=True) / 127, 1e-12).astype(np.float32)
+        q = np.clip(np.round(wg / scale), -127, 127).astype(np.int8)
+        new_inits += [numpy_helper.from_array(q, n + "__q"), numpy_helper.from_array(scale, n + "__scale"),
+                      numpy_helper.from_array(np.array(w.shape, dtype=np.int64), n + "__shape")]
+        nodes += [helper.make_node("Cast", [n + "__q"], [n + "__qf"], to=TensorProto.FLOAT, name=n + "__cast"),
+                  helper.make_node("Mul", [n + "__qf", n + "__scale"], [n + "__deq"], name=n + "__mul"),
+                  helper.make_node("Reshape", [n + "__deq", n + "__shape"], [n], name=n + "__reshape")]
+    del g.initializer[:]
+    g.initializer.extend(new_inits)
+    for node in reversed(nodes):
+        g.node.insert(0, node)
     onnx.checker.check_model(m)
     onnx.save(m, dst)
+
+
+def file_hash(path):
+    import hashlib
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()[:12]
 
 
 def main():
@@ -69,16 +89,16 @@ def main():
     int8_path = os.path.join(args.out_dir, "model_int8.onnx")
     quantize_dynamic(fp32_path, int8_path, weight_type=QuantType.QInt8)
 
-    # GPU model: weights *stored* as fp16 (half the download), but every weight goes
-    # through a Cast to fp32, so the GPU computes in fp32. ONNX Runtime constant-folds
-    # those Casts on the CPU when the session is created, so this also works on GPUs
-    # without WebGPU's "shader-f16" feature.
+    # GPU model: weights stored as int8, turned back into fp32 when the model loads
+    # (see save_int8_weights_fp32_compute), so the GPU computes in fp32.
     gpu_path = os.path.join(args.out_dir, "model_gpu.onnx")
-    save_fp16_weights_fp32_compute(fp32_path, gpu_path)
+    save_int8_weights_fp32_compute(fp32_path, gpu_path)
 
     with open(os.path.join(args.out_dir, "vocab.json"), "w") as f:
+        # ?v=<content hash> so a browser never mixes a cached old model with a new page
+        files = {k: f"{os.path.basename(p)}?v={file_hash(p)}" for k, p in (("cpu", int8_path), ("gpu", gpu_path))}
         json.dump({"vocab": tok.itos, "max_len": cfg.max_text_len, "step": ckpt["step"],
-                   "channels": cfg.channels, "image_size": cfg.image_size}, f)
+                   "channels": cfg.channels, "image_size": cfg.image_size, "files": files}, f)
 
     # Sanity check against PyTorch (int8 differs a bit per step; samples look the same)
     import onnxruntime as ort

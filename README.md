@@ -10,7 +10,7 @@ A small text-to-image diffusion model (35M parameters) that draws **16×16 pixel
 
 ## Using the web demo
 
-1. Open the [demo page](https://danielfvm.github.io/tiny-sprite-diffusion/) and wait until the status line says *Model loaded*. The first visit downloads roughly 60–100 MB (the model plus the ONNX runtime). Your browser caches it afterwards.
+1. Open the [demo page](https://danielfvm.github.io/tiny-sprite-diffusion/) and wait until the status line says *Model loaded*. The first visit downloads about 65 MB (a 35 MB model plus the ONNX runtime). Your browser caches it afterwards.
 2. Type a prompt such as `blue slime`, `iron sword`, `golden crown` or `wooden treasure chest`, then press **Generate**.
 3. The sprite appears enlarged and at its real 16×16 size. Use **Download 16×16 PNG** to save it with a transparent background. Earlier results stay below as thumbnails; click one to show it again.
 
@@ -75,7 +75,7 @@ python -m venv .venv
 - **Text encoder:** a small 4-layer transformer trained from scratch together with the denoiser, with one token per word. Cross-attention lets each pixel look at the caption words.
 - **Training objective:** flow matching (rectified flow) with logit-normal timestep sampling. 10% of captions are dropped during training, so sampling can use classifier-free guidance.
 - **Sampling:** Euler steps from noise to image, the same in Python (`model.py`) and in JavaScript (`demo/index.html`).
-- **In the browser:** [ONNX Runtime Web](https://onnxruntime.ai/) runs the model on the GPU through WebGPU (weights stored as fp16, math in fp32, so it also works on GPUs without fp16 support), or an int8 version on the CPU through WebAssembly. If the GPU fails, the page switches to the CPU automatically.
+- **In the browser:** [ONNX Runtime Web](https://onnxruntime.ai/) runs the model on the GPU through WebGPU (weights stored as int8, math in fp32, so it also works on GPUs without fp16 support), or an int8 version on the CPU through WebAssembly. If the GPU fails, the page switches to the CPU automatically.
 
 The demo model was trained for 40,000 steps at batch size 128 (about 5M images, under 4 epochs) on a single 16 GB GPU.
 
