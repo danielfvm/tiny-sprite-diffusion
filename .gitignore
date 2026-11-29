@@ -1,0 +1,10 @@
+# dataset (download separately, see README) and training outputs
+data/
+checkpoints/
+# local environment / caches
+.venv/
+__pycache__/
+*.pyc
+# generate.py output
+output*.png
+*.tmp.onnx
